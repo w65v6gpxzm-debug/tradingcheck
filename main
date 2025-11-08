@@ -1,0 +1,199 @@
+# %% [markdown]
+# # Exploratory Data Analysis of Multi-Feature Time Series
+# **Author:** Thomas Wormell
+# 
+# This notebook explores the structure, correlations, dimensionality and lead-lag relationships present
+# in a time series dataset containing 56 numerical features across 8688 time steps. The focus is on:
+# - Identifying trends and behavioural regimes
+# - Detecting clusters and redundancies
+# - Understanding latent factor structure via PCA
+# - Examining directional influence using Granger causality
+
+
+import pandas as pd
+import numpy as np
+import matplotlib.pyplot as plt
+import seaborn as sns
+from sklearn.preprocessing import StandardScaler
+from sklearn.decomposition import PCA
+from statsmodels.tsa.stattools import grangercausalitytests, adfuller
+
+df = pd.read_csv("TEST_Trader_Quant_dataset (2).csv")
+
+# %% [markdown]
+# ## 1. Dataset Overview
+
+# %%
+print("Dataset Shape:", df.shape)
+display(df.head())
+
+"""
+The dataset contains 8688 time points and 56 numerical features.
+The features are on different scales, so scaling is required before PCA and fair comparison.
+"""
+
+
+desc = df[['1','3','11']].describe().T
+desc['std/mean'] = (desc['std'] / desc['mean']).round(3)
+print("\nSummary statistics for selected features:")
+display(desc[['mean','std','min','max','std/mean']])
+
+# %% [markdown]
+# ## 2. Trend and Temporal Behaviour
+
+
+features_to_plot = ['1', '3', '11']
+window = 168  # approx one week if hourly
+
+plt.figure(figsize=(12, 8))
+for i, col in enumerate(features_to_plot, 1):
+    plt.subplot(len(features_to_plot), 1, i)
+    plt.plot(df.index, df[col], label=f"Feature {col} (raw)")
+    plt.plot(df.index, df[col].rolling(window, center=True).mean(), color='red', label="7-day MA")
+    plt.title(f"Feature {col}: raw series vs smoothed")
+    plt.legend()
+plt.tight_layout()
+plt.show()
+
+
+def adf_test(series, name):
+    series = series.dropna()
+    stat, p, *_ = adfuller(series, autolag="AIC")
+    verdict = "Stationary" if p < 0.05 else "Non-stationary"
+    print(f"{name}: ADF stat={stat:.3f}, p={p:.3e} → {verdict}")
+
+print("ADF tests:")
+adf_test(df['1'], 'Feature 1')
+adf_test(df['3'], 'Feature 3')
+adf_test(df['11'], 'Feature 11')
+
+"""
+Feature 1 shows gradual drift.
+Feature 3 shows volatility shocks.
+Feature 11 is steady and closer to stationary behaviour.
+"""
+
+# %% [markdown]
+# ## 3. Correlation Structure and Clustering
+
+
+corr_matrix = df.corr()
+sns.clustermap(corr_matrix, cmap="coolwarm", method="average", figsize=(12, 12), center=0)
+plt.show()
+
+
+def top_abs_corr_pairs(corr, top_n=20):
+    c = corr.abs()
+    upper = c.where(np.triu(np.ones(c.shape), k=1).astype(bool))
+    return upper.stack().sort_values(ascending=False).head(top_n)
+
+pairs = top_abs_corr_pairs(corr_matrix)
+print("\nTop absolute correlation pairs:")
+print(pairs)
+
+
+near_dupes = pairs[pairs >= 0.995]
+print("\nNear-duplicate feature pairs (corr ≥ 0.995):")
+print(near_dupes if len(near_dupes) else "None")
+
+
+thr = 0.90
+A = (corr_matrix.abs() >= thr).astype(int)
+np.fill_diagonal(A.values, 0)
+unvisited = set(corr_matrix.columns)
+clusters = []
+
+while unvisited:
+    node = unvisited.pop()
+    stack = [node]
+    group = {node}
+    while stack:
+        u = stack.pop()
+        neighbors = set(A.columns[A.loc[u] == 1]) & unvisited
+        group |= neighbors
+        stack.extend(neighbors)
+        unvisited -= neighbors
+    clusters.append(sorted(group))
+
+clusters = [c for c in clusters if len(c) >= 3]
+print("\nHigh-correlation clusters (corr ≥ 0.90):")
+for c in clusters:
+    print(c)
+
+"""
+There are tight correlation clusters that move together.
+Some features are nearly duplicates, meaning dimensionality can be reduced.
+"""
+
+# %% [markdown]
+# ## 4. Principal Component Analysis (PCA)
+
+
+scaler = StandardScaler()
+X_scaled = scaler.fit_transform(df)
+pca = PCA(n_components=56, random_state=0)
+pca.fit(X_scaled)
+
+explained = pca.explained_variance_ratio_
+cum_var = explained.cumsum()
+
+plt.figure(figsize=(8, 4))
+plt.bar(range(1,15), explained[:14]*100)
+plt.plot(range(1,15), cum_var[:14]*100, marker='o', color='black')
+plt.title("Scree Plot")
+plt.xlabel("PC")
+plt.ylabel("Variance Explained %")
+plt.tight_layout()
+plt.show()
+
+print(f"PCs for 80% variance: {np.argmax(cum_var >= 0.80) + 1}")
+print(f"PCs for 90% variance: {np.argmax(cum_var >= 0.90) + 1}")
+
+# %%
+loadings = pd.DataFrame(pca.components_.T, index=df.columns.astype(str))
+print("\nTop contributors to PC1:")
+display(loadings[0].abs().sort_values(ascending=False).head(8))
+
+print("Top contributors to PC2:")
+display(loadings[1].abs().sort_values(ascending=False).head(8))
+
+# %% [markdown]
+# ## 5. Lead-Lag Effects (Granger Causality)
+
+
+g1 = grangercausalitytests(df[['48','39']], maxlag=1, verbose=False)
+g2 = grangercausalitytests(df[['39','48']], maxlag=1, verbose=False)
+g3 = grangercausalitytests(df[['3','2']], maxlag=1, verbose=False)
+g4 = grangercausalitytests(df[['2','3']], maxlag=1, verbose=False)
+
+print("39 → 48 p-value:", g1[1][0]['ssr_ftest'][1])
+print("48 → 39 p-value:", g2[1][0]['ssr_ftest'][1])
+print("2 → 3 p-value:", g3[1][0]['ssr_ftest'][1])
+print("3 → 2 p-value:", g4[1][0]['ssr_ftest'][1])
+
+w = 168
+rollcorr = df['39'].rolling(w).corr(df['48'])
+plt.figure(figsize=(10,4))
+plt.plot(rollcorr)
+plt.title("Rolling Correlation: Feature 39 vs 48")
+plt.axhline(0, color='black')
+plt.tight_layout()
+plt.show()
+
+"""
+Feature 39 leads Feature 48.
+Features 2 and 3 influence each other.
+Lead-lag structure suggests potential predictive signals.
+"""
+
+# %% [markdown]
+# ## Final Summary
+
+# %%
+summary = {
+    "Near-duplicate pairs (corr ≥ 0.995)": near_dupes.to_dict() if len(near_dupes) else "None",
+    "High-corr clusters (≥0.90)": clusters,
+    "PCs for 80% variance": int(np.argmax(cum_var >= 0.80) + 1),
+    "PCs for 90% variance": int(np.argmax(cum_var >= 0.90) + 1),
+}
+summary
